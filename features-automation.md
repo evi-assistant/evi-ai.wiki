@@ -11,7 +11,7 @@ These four features make up eVi's **automation** surface. They let you save reus
 | **Scheduled tasks** | A saved prompt (or an eval suite) plus a cron expression. A background scheduler fires it on schedule and writes the output to a log file. | `~/.evi/scheduled/*.json` (one file per task), logs in `~/.evi/logs/scheduled/` |
 | **Channels** | A way to push an external alert/notification into a **live web session** so the assistant sees it on its next turn. | In-memory on the running web session (not persisted) |
 
-Use **recipes** for repeatable multi-step flows you run by hand (a morning standup, a release-notes draft). Promote a recipe to a **routine** when you want a cron box, IFTTT, a GitHub Action, or a home-automation hub to trigger it over HTTP. Use **scheduled tasks** for single recurring prompts (a daily digest) or to watch for model drift with **scheduled evals**. Use **channels** to nudge an already-open chat with a fresh fact (a build finished, a sensor tripped).
+Use **recipes** for repeatable multi-step flows you run by hand (a morning standup, a release-notes draft). Promote a recipe to a **routine** when you want a cron box, IFTTT, a GitHub Action, or a home-automation hub to trigger it over HTTP. Use **scheduled tasks** for single recurring prompts (a daily digest) or to watch for model drift with **scheduled evals**. Use **channels** to nudge an already-open chat with a fresh fact (a build finished, a sensor tripped). To run one prompt inside a CI job, with no eVi server to call, use the [`evi-run` GitHub Action](#ci--the-evi-run-github-action).
 
 ## How it works
 
@@ -32,7 +32,8 @@ The webhook endpoint `POST /api/routine/<token>` (in the web server):
 - Bypasses the normal web auth token (external callers don't have it) and instead validates the path token with a constant-time compare (`secrets.compare_digest`).
 - Returns `404` if the token matches nothing **or** the routine is disabled.
 - Runs the recipe **headless** (no streaming UI) and returns JSON: `{"ok": true, "routine": <name>, "results": [{label, prompt, text, error}, …]}`.
-- Permission policy: by default a routine runs **restricted** — only your auto-approved tool categories are allowed; everything else is **denied, never prompted** (`permission_callback` returns `False`). Set `yes` to auto-approve **all** tools for that routine (`agent.enable_auto_all()`).
+- Permission policy: by default a routine runs **restricted** — only what you pre-approved runs (the `[auto] auto_approve` categories, your `allow` rules, trusted dirs and domains); everything else is **denied, never prompted**. The webhook is triggered from outside, so the run is pinned to `deny`: `[auto] unattended_policy = "allow"` and `[auto] mode` yolo or accept_edits don't apply to it (see [Unattended runs](features-permissions-and-sandbox#unattended-runs)). Set `yes` to auto-approve **all** tools for that routine (`agent.enable_auto_all()`); protected paths, secret reads and the destructive-command guard still deny.
+- A delegate CLI-agent backend (`codex`, `gemini`, `amp`, `qwen`, `copilot`) makes the webhook answer `409` unless `[llm] allow_cli_agent_unattended = true`.
 
 ### Scheduled tasks
 
@@ -40,20 +41,28 @@ A scheduled task (`evi/scheduled.py`) is one JSON file per task under `~/.evi/sc
 
 The scheduler (`evi/scheduler.py`) wraps APScheduler's `BackgroundScheduler`:
 - On `start()` it schedules every **enabled** task. Tasks with an invalid cron string are **logged and skipped** (not fatal).
-- When a job fires, eVi builds a **fresh one-shot `Agent`** (no history carries between runs), sends the prompt with a system note that says it's running unattended, captures the assistant text (plus a tool trace), and writes it to `~/.evi/logs/scheduled/<id>_<timestamp>.log`. The run status is recorded on the task (`"ok"` or `"error: …"`).
-- For `kind="eval"`, the `prompt` field holds the **suite name**; the run executes the suite and records status as `ok (P/T)` or `fail (P/T)` so drift shows up in `evi schedule list`.
+- When a job fires, eVi builds a **fresh one-shot agent** (no history carries between runs) the way every front end does (`evi.sdk.build_agent`), so safe mode, your hooks and your guardrails apply; it gets no project context. It sends the prompt with a system note that says it's running unattended, captures the assistant text (plus a tool trace), and writes it to `~/.evi/logs/scheduled/<id>_<timestamp>.log`, whose header names the run's policy (`# policy: deny`). The log and the recorded status are [redacted](features-secret-redaction): an API key a tool printed shows as `[REDACTED:<kind>]`.
+- Nobody is there to approve a tool call: the auto-approved categories (and `allow` rules, trusted dirs and domains) run, and anything that would ask follows `[auto] unattended_policy`, **denied** by default. See [Unattended runs](features-permissions-and-sandbox#unattended-runs).
+- The run status is recorded on the task: `ok`; `denied: <tools> (policy <policy>)` when a call was refused (the rest of the run still happened); `error: <message>` when the turn failed; or `ERROR: <type>: <message>` when the run couldn't start, e.g. `ERROR: CliAgentUnattended: …` for a delegate CLI-agent backend, which a scheduled task refuses unless `[llm] allow_cli_agent_unattended = true`.
+- For `kind="eval"`, the `prompt` field holds the **suite name** (one of yours); the run uses the same engine as `evi eval run`: each case in a throwaway workspace under the implementer policy (the log says `# policy: implementer (each case in a throwaway workspace)`), on the configured `[llm]` backend and model, with no user hooks. Every run keeps a report under `~/.evi/evals/reports/<suite>/`, which the log names and the Evals panel shows. The status is `ok (P/T)` when the report is green and every case ran, else `fail (P/T)`: P cases passed of the suite's T, with expected failures and skipped cases counted after it (`ok (5/6, 1 expected to fail)`, `fail (1/4, 3 skipped)`). A run that skipped any case is `fail`, so drift, and a check that quietly ran less, show up in `evi schedule list` ([Evals → Scheduled evals](features-evals#scheduled-evals-drift-watch)).
 - `misfire_grace_time` is 300s, so a job that's slightly late still fires.
-- The scheduler runs from **either** the standalone `evi scheduler` daemon **or** automatically inside `evi web` (started in the app's lifespan). If APScheduler isn't installed, the web app logs that the scheduler didn't start and keeps serving — it does **not** crash.
+- The scheduler runs from **either** the standalone `evi scheduler` daemon **or** automatically inside `evi web` (started in the app's lifespan). If APScheduler isn't installed, the web app logs that the scheduler didn't start and keeps serving — it does **not** crash. In safe mode `evi web` and the desktop app don't start it at all.
 
 ### Channels
 
+These are *session* channels: alerts into a web session. Messaging eVi from
+your phone is a different feature, the Telegram chat channel; see
+[Chat channels (Telegram)](features-channels).
+
 Channels are the lightest mechanism. `POST /api/session/<id>/channel` with a JSON body `{"text": "...", "source": "..."}` appends a system note (`[channel:<source>] <text>`) to that live session's history so the assistant sees it on its next turn, and records it in the session's channel log. The matching `GET` returns recent channel messages (for a UI badge). The sender authenticates with the **normal web token** (unlike routines). Channel context is **live-session only** — it is **not** persisted across reloads.
+
+With `"run": true` in the body the session acts on the text at once: eVi runs a headless turn in it and returns `{"ok": true, "source": …, "ran": true, "reply": …}` (or `"ran": false` with `"reason": "session busy"`, keeping the text as a note, while a turn is running). Nobody is watching that turn and the text comes from outside, so it is pinned to `deny`: only `[auto] auto_approve`, your `allow` rules and trusted dirs and domains let a call run. What you turned on for that session yourself (`/auto on`, its own approvals, `[auto] mode` yolo or accept_edits) does not apply during the turn and is back afterwards. A delegate CLI-agent backend makes the push answer `409` unless `[llm] allow_cli_agent_unattended = true`.
 
 ## Setup
 
 ### eVi home and config file
 
-Everything lives under `~/.evi/` (override the whole location with the `EVI_HOME` environment variable). The primary config is `~/.evi/config.toml`. Tool toggles in `[tools]` (e.g. `memory`, `skills`, `mcp`) affect what scheduled tasks and routines can do, since each builds an agent from your current config.
+Everything lives under `~/.evi/` (override the whole location with the `EVI_HOME` environment variable). The primary config is `~/.evi/config.toml`. Tool toggles in `[tools]` (e.g. `memory`, `skills`, `mcp`) affect what scheduled tasks and routines can do, since each builds an agent from your current config, and `[auto]` decides which of their calls run without asking (`auto_approve`, `rules`, trusted dirs and domains, and for scheduled tasks `unattended_policy`).
 
 Paths created/used by these features:
 
@@ -100,7 +109,11 @@ The web and desktop apps expose recipes and multi-model routes together under
 
 - **Recipes** — each saved recipe is listed with its steps; a **Run** button
   runs the recipe headless server-side (`POST /api/recipes/run`, one shared
-  agent across steps, auto-approved) and shows each step's output inline.
+  agent across steps) and shows each step's output inline. Nobody can approve
+  a call mid-run, so auto-approved categories run and anything that would ask
+  follows `[auto] unattended_policy` (denied by default); the response
+  (`{ok, name, steps, policy}`) names the policy. A delegate CLI-agent backend
+  gets `409` unless `[llm] allow_cli_agent_unattended = true`.
 - **Routes** — add / list / remove the multi-model routing rules in
   `~/.evi/routes.json` (`GET`/`POST /api/routes`, `POST /api/routes/remove`),
   the same store the CLI's `evi route` commands manage. Each rule maps a set of
@@ -131,10 +144,10 @@ evi route enable                                     # router_enabled = true
 evi routine add <name> --recipe <recipe> [--yes] [--overwrite]   # -r is short for --recipe
 evi routine list                                                 # names, target recipes, tokens
 evi routine remove <name>
-evi routine run <name>                                           # run locally, exactly as the webhook would
+evi routine run <name>                                           # run the routine's recipe locally, in this terminal
 ```
 
-`add` validates that the recipe exists first, then prints the curl command to trigger it. `--yes` here makes the routine auto-approve **all** tools when triggered. The webhook itself is `POST /api/routine/<token>` against your running `evi web` server.
+`add` validates that the recipe exists first, then prints the curl command to trigger it. `--yes` here makes the routine auto-approve **all** tools when triggered. The webhook itself is `POST /api/routine/<token>` against your running `evi web` server. `evi routine run` is not the webhook: you are at the terminal, so without `yes` a tool that would ask prompts you there instead of being denied.
 
 ### Scheduled tasks — `evi schedule` and `evi scheduler`
 
@@ -144,12 +157,12 @@ evi schedule list                  # id, name, cron, last status, on/off
 evi schedule remove <task_id>
 evi schedule enable <task_id>
 evi schedule disable <task_id>     # kept on disk, just won't fire
-evi schedule run-now <task_id>     # run immediately, ignoring cron; prints the log path
+evi schedule run-now <task_id>     # run immediately, ignoring cron; prints the log path and status
 
 evi scheduler [--reload-interval <seconds>]   # run the scheduler in the foreground (Ctrl-C to stop)
 ```
 
-You must pass **either** `--prompt` or `--eval` (not neither). `evi scheduler` re-syncs jobs with disk every `--reload-interval` seconds (default 60), so `evi schedule add/remove/...` changes are picked up without a restart. If you run `evi web`, the scheduler starts automatically — you don't need a separate `evi scheduler` process.
+You must pass **either** `--prompt` or `--eval` (not neither). `evi scheduler` prints the policy its jobs run under (`policy=deny`) and re-syncs jobs with disk every `--reload-interval` seconds (default 60), so `evi schedule add/remove/...` changes are picked up without a restart. If you run `evi web`, the scheduler starts automatically — you don't need a separate `evi scheduler` process.
 
 ### Channels — HTTP only
 
@@ -159,6 +172,58 @@ GET  /api/session/<session_id>/channel   -> {"messages": [...]}
 ```
 
 Authenticate with your normal web token. `text` is required; `source` is optional.
+
+### CI — the `evi-run` GitHub Action
+
+`.github/actions/evi-run` is a composite action that installs eVi on the runner, writes a throwaway config for your backend and runs one prompt with [`evi run`](features-structured-and-batch#cli-single-headless-run). Reference it as `evi-assistant/evi-ai/.github/actions/evi-run@main`; [`examples/github/pr-review.yml`](https://github.com/evi-assistant/evi-ai/blob/main/examples/github/pr-review.yml) is a ready PR-review workflow built on it.
+
+| Input | Default | What it does |
+|---|---|---|
+| `prompt` / `prompt_file` | — | The prompt, or a file holding it (set one of the two). |
+| `format` | `text` | `text` (the answer), `json` (the [run report](features-structured-and-batch#the-run-report)) or `stream-json` (the run's events, one JSON object per line). |
+| `max_turns` | blank: eVi's default, 12 | The most model round trips the run may take (`evi run --max-turns`). |
+| `mode` | blank | The tool preset: `chat`, `cowork` or `code`. |
+| `auto_approve` | `false` | `true` approves every tool call (`evi run --yes`). With `false`, the config the action writes approves no tool category, so every tool call is denied. Leave it `false` for untrusted input. |
+| `backend`, `base_url`, `api_key`, `model` | blank | The backend to use. Leave them blank to bring your own `$EVI_HOME/config.toml`. |
+| `version`, `extras`, `python-version` | latest, `web,mcp,web-tools`, `3.13` | What to install. |
+
+| Output | What it holds |
+|---|---|
+| `result` | `evi run`'s stdout: the answer, the JSON report or the NDJSON events. Untrusted model text. |
+| `exit_code` | `evi run`'s exit code: 0 done, 1 error, 2 usage, 3 max_turns, 4 permission_denied or guardrail, 5 checks_failed, 6 stop_hook_exhausted, 130 interrupted. |
+| `stop_reason` | The run report's `stop_reason` (`format` `json` or `stream-json`; empty for `text`). |
+| `session_id` | The run's session id (`format` `json` or `stream-json`; empty for `text`). |
+
+The step writes its outputs first and then exits with `evi run`'s exit code, so it fails whenever the run didn't end `done`: an error, a run out of turns (exit 3, in the `text` format too), a refused prompt, project checks that still fail (exit 5, `checks_failed`) or a stop hook that kept blocking (exit 6, `stop_hook_exhausted`). To act on such a run, give the step `continue-on-error: true` and check `outputs.stop_reason` in the next one. `stop_reason` and `session_id` carry only values eVi itself writes, a stop reason from the fixed list and a plain session id; anything else leaves them empty, so text a model put in the output can't forge them. Tool calls the action's config denies don't fail the step: the run is `done` when the model finishes without them, and the `json` report lists them in `denied_tools`.
+
+Read every output through `env:`, never as `${{ }}` inside a `run:` or `script:`, and don't print `result` without stopping workflow-command parsing (the [example workflow](https://github.com/evi-assistant/evi-ai/blob/main/.github/workflows/evi-run-example.yml) shows how):
+
+```yaml
+- name: Triage
+  id: triage
+  continue-on-error: true
+  uses: evi-assistant/evi-ai/.github/actions/evi-run@main
+  with:
+    prompt_file: triage-prompt.md
+    format: json
+    mode: chat
+    max_turns: "4"
+    backend: openai_compat
+    base_url: ${{ secrets.LLM_BASE_URL }}
+    api_key: ${{ secrets.LLM_API_KEY }}
+    model: ${{ secrets.LLM_MODEL }}
+
+- name: Use the answer
+  env:
+    STOP: ${{ steps.triage.outputs.stop_reason }}
+    CODE: ${{ steps.triage.outputs.exit_code }}
+    REPORT: ${{ steps.triage.outputs.result }}
+  run: |
+    echo "eVi stopped: $STOP (exit $CODE)"
+    printf '%s\n' "$REPORT" | jq -r .text > triage.md
+```
+
+The safety notes for prompts that carry untrusted text (a PR diff, an issue body) are at the top of `.github/actions/evi-run/action.yml`: use `mode: chat`, put the text in `prompt_file`, and leave `auto_approve` off.
 
 ## Examples
 
@@ -240,7 +305,7 @@ evi schedule list
 
 # Test it right now without waiting for 9am:
 evi schedule run-now 3f9a1c2d
-# ran 3f9a1c2d → /home/you/.evi/logs/scheduled/3f9a1c2d_20260609_090000.log
+# ran 3f9a1c2d → /home/you/.evi/logs/scheduled/3f9a1c2d_20260609_090000.log (ok)
 
 # Let it fire on schedule (or just run `evi web`, which starts the scheduler too):
 evi scheduler
@@ -255,7 +320,7 @@ evi schedule add \
   --eval my-suite
 ```
 
-The task's `kind` is `eval` and its `prompt` field holds the suite name. After it runs, `evi schedule list` shows a pass ratio in the status, e.g. `last=ok (12/12)` or `last=fail (10/12)`.
+The task's `kind` is `eval` and its `prompt` field holds the suite name. After it runs, `evi schedule list` shows a pass ratio in the status, e.g. `last=ok (12/12)`, `last=fail (10/12)` or `last=fail (11/12, 1 skipped)`, and each run's report is kept under `~/.evi/evals/reports/`.
 
 ### Example 5 — push a channel alert into a live web session
 
@@ -272,12 +337,14 @@ Response: `{"ok": true, "source": "ci", "pending": 1}`. The assistant sees `[cha
 
 - **Recipes share one conversation; scheduled tasks do not.** Recipe steps run in a single shared agent so they can reference each other. Each scheduled-task firing builds a fresh agent with **no** memory of prior runs.
 - **Routine tokens are the only auth on the webhook.** Anyone with the token can trigger the routine — treat `~/.evi/routines.json` and the printed curl commands as secrets. The endpoint deliberately bypasses the web auth token so external callers can reach it; it uses a constant-time token compare.
-- **Routines fail closed on permissions.** Unless a routine is marked `yes`, any tool that isn't in your auto-approved categories is **denied, never prompted** (no human is there to approve). Use `yes` only for routines you fully trust.
+- **Routines fail closed on permissions.** Unless a routine is marked `yes`, any tool that isn't in your auto-approved categories is **denied, never prompted** (no human is there to approve), whatever `[auto] unattended_policy` or `[auto] mode` says. Use `yes` only for routines you fully trust.
+- **Scheduled tasks and web recipe runs fail closed too.** A call outside your auto-approved categories is denied unless you set `[auto] unattended_policy = "allow"`. Check `evi schedule list` for a `denied: …` status after adding a task that needs more, and see [Unattended runs](features-permissions-and-sandbox#unattended-runs).
 - **Scheduler is fail-open.** Missing APScheduler doesn't crash `evi web` — the scheduler simply doesn't start and the rest of the app keeps serving. Tasks with a bad cron string are logged and skipped, not fatal.
 - **Disable vs remove.** `evi schedule disable` keeps the task file on disk; it just won't fire. `evi routine`'s `enabled = false` similarly makes the webhook return `404`.
 - **Channels are ephemeral.** Channel pushes are live-session-only context and are **not** persisted across reloads; if the session is gone, `GET …/channel` returns an empty list.
 - **Path-traversal safety.** Recipe names are slugified to a bare filename, and scheduled-task ids reject `/`, `\`, and `..`, so neither can write outside their directory.
 - **Run scope of headless routines.** Routine runs (and `evi routine run`) use `run_recipe_headless`, returning per-step `{label, prompt, text, error}` — a failing step records its `error` but the remaining steps still run.
+- **No worktree isolation here.** Recipes, routines, scheduled tasks and channel pushes work in eVi's own folder, so a job that edits files edits that checkout. To keep an unattended edit off it, start it as `evi run --worktree auto …` (its own branch and folder under `.worktrees/`, and a report of what it left there; see [the run report](features-structured-and-batch#the-run-report)), or use `evi workflow run` with `isolate = "worktree"` steps. The web app's Dispatch refuses a workflow with such a step (`400`). See [Agents → Isolated runs](features-agents#isolated-runs-git-worktrees).
 
 Source files: `C:\evi\evi\recipes.py`, `C:\evi\evi\routines.py`, `C:\evi\evi\scheduled.py`, `C:\evi\evi\scheduler.py`, with CLI commands in `C:\evi\evi\apps\cli\main.py` and HTTP endpoints in `C:\evi\evi\apps\web\server.py`.
 

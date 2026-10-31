@@ -14,16 +14,17 @@ Legend: ✅ first-class · ◐ partial / via a related surface · ⌨️ CLI-onl
 | `chat` | interactive chat | ✅ main view | ✅ | the core loop |
 | `run` | headless one-shot | ◐ `/api/chat` | ◐ | scripting; no "run once" button (not needed) |
 | `batch` | many prompts → JSONL | ⌨️ | ⌨️ | batch/scripting |
-| `eval` | prompt→assertion suites | ✅ settings → Evals | ✅ | browse suites/cases + run with per-case PASS/FAIL |
+| `eval` | suites that check the answer and what a run did: list/new/run/compare, `baseline record` (director only) | ◐ settings → Evals | ◐ | the panel shows the latest pass rate per suite, model and backend from `evi eval run`'s reports, and browses and runs your suites on the same engine as `evi eval run` (throwaway workspaces, the implementer policy, a report per run) with the configured backend; `--runs`, `--backend fake`, `compare` and the `--baseline` gate are CLI-only ([guide](features-evals)) |
 | `ultracode` | exhaustive multi-agent pass | ✅ settings → Ultracode | ✅ | `/ultra` + `/effort ultracode` in REPL; stages shown in the panel |
 | `agents` | list subagent profiles | ◐ used by `delegate` | ◐ | a "profiles" list could live in Dispatch |
 | `workflow` | run/list/new/show | ◐ run+list via 🗂 Dispatch | ◐ | authoring stays CLI |
 | `peer` | federation peers (list/add/remove/scan/run) | ✅ settings → Peers | ✅ | live status + LAN scan; `/api/federate` serves |
 | `link` | make `evi://` deep links | n/a | ✅ scheme handler | desktop opens the links |
-| `stats` | local usage analytics | ✅ settings → Usage | ✅ | sessions/messages/tokens, roles, top tools, busy days |
+| `stats` | local usage analytics | ✅ settings → Usage | ✅ | sessions/messages/tokens, roles, top tools, busy days; `--provenance` (attested eVi share of a repository's history) is CLI-only |
 | `sessions` | list/resume/fork/handoff | ✅ tabs/history; handoff API | ✅ | resume via `/?session=` |
 | `recipe` | saved multi-turn flows | ✅ settings → Routes & Recipes | ✅ | browse steps + run; also via `routine` webhook |
 | `routine` | webhook → recipe | ◐ `/api/routine/{token}` | ◐ | inbound trigger |
+| `companion` | the proactive watcher: status/on/off/check/brief/feed/proposals/approve/reject/instructions | ✅ settings → Companion | ✅ | switch, Check now, feed, approval cards (two clicks), instructions editor; `brief --force` is CLI-only; the `--since` / `--state` filters and JSON are in the API (`/api/companion/*`), not the panel ([guide](features-companion)) |
 | `style` | output styles | ✅ settings (llm.output_style) | ✅ | |
 | `voice` | TTS engine/speak/listen | ✅ settings → Voice; speak toggle | ✅ | |
 | `guardrails` | content filter rules | ✅ settings → Guardrails | ✅ | validated `guardrails.toml` editor + rule summary |
@@ -32,8 +33,8 @@ Legend: ✅ first-class · ◐ partial / via a related surface · ⌨️ CLI-onl
 | `keybindings` | path/list (effective bindings) | n/a | n/a | REPL-only feature |
 | `plugin` | add/list/remove/search/install | ✅ settings → Plugins | ✅ | list installed, search marketplace, install/remove |
 | `skill` | list/show/import/remove (incl. Claude skills) | ◐ used in chat via `invoke_skill` | ◐ | skills load on demand; no manager UI (file/CLI managed) |
-| `mcp` | servers add/remove/enable/list + serve | ✅ settings → MCP | ✅ | manage servers in-app; env vars via CLI/file |
-| `models` | list/use/info/pull | ✅ Model picker + settings | ✅ | recommended-pull flow |
+| `mcp` | servers add/remove/enable/list + serve | ✅ settings → MCP | ✅ | manage servers in-app; env vars via CLI/file; the `agent` category (the director's task API) is served only by `evi mcp serve`, never from the app |
+| `models` | list/use/info/pull/recommend | ✅ Model picker + settings | ✅ | recommended-pull flow; `evi models recommend --verify` (rank the recommended models on an eval suite) is CLI-only, and its reports show in settings → Evals |
 | `config` | show/path | ✅ full settings screen | ✅ | the settings UI *is* config |
 | `route` | multi-model routing | ✅ settings → Routes & Recipes | ✅ | add/list/remove routing rules |
 | `sync` | git sync of ~/.evi | ⌨️ | ⌨️ | machine admin |
@@ -44,6 +45,9 @@ Legend: ✅ first-class · ◐ partial / via a related surface · ⌨️ CLI-onl
 | `rewind` | undo file writes | ✅ rewind dialog | ✅ | checkpoints |
 | `setup` | first-run wizard | ◐ | ✅ first-run | desktop onboarding |
 | `review` | multi-agent code review | ⌨️ | ⌨️ | dev workflow |
+| `task` | the repository's task queue: new/list/show/claim/release/submit/reopen/start, and the director's verify/reject | ⌨️ | ⌨️ | dev workflow; an MCP client can file, start, steer and cancel tasks through `evi mcp serve --categories agent`; verify and reject run only from the director's own shell ([guide](features-tasks)) |
+| `attest` | the director's attestation key (init/status) | ⌨️ | ⌨️ | director only, never from inside eVi |
+| `evidence` | evidence bundles: `evi evidence collect`, `evi evidence commit-body`, `evi evidence prune` | ⌨️ | ⌨️ | dev workflow; `evi run --evidence DIR` for a plain run ([guide](features-evidence)) |
 | `finetune` | export training data | ⌨️ | ⌨️ | scripting |
 | `worktree`/`profile`/`scheduler` | dev/daemon | ⌨️ | ⌨️ | admin |
 
@@ -77,8 +81,10 @@ might want — are now all shipped as settings sections: the **guardrails editor
 (Guardrails), the **plugin browser/installer** (Plugins), the **usage/stats
 view** (Usage), the **evals results panel** (Evals), and **routes + recipes
 management** (Routes & Recipes). Suite/recipe *authoring* still happens in TOML
-files (or via `evi eval new` / `evi recipe new`), but browsing and running them
-no longer requires the CLI.
+files (or via `evi eval new` / `evi recipe new`), but browsing them, and
+running recipes and answer-only eval suites, no longer requires the CLI. An
+eval suite that checks what a run did (tools, files, commands) runs with
+`evi eval run`, whose results the Evals panel then shows.
 
 
 ---

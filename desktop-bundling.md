@@ -21,6 +21,31 @@ The Rust shell (`desktop/src-tauri/src/main.rs`) decides at launch:
 So the *same* app binary works as a thin shell over system Python **and**
 as a standalone app — it just depends on whether a sidecar was bundled.
 
+Who can reach the server ([Security: who can reach eVi's web server](security) has the details):
+
+- **Local** binds `127.0.0.1`, where no access token is needed. With
+  `[federation] bind_lan = true` it binds `0.0.0.0` instead, always with a
+  token: `[web] auth_token` if set, else one the app generates once, keeps in
+  `~/.evi/desktop-token` and passes to the server as `EVI_WEB_AUTH_TOKEN`. If
+  no token can be had, it stays on loopback. The app injects the token it uses
+  into its window, so the UI signs itself in.
+- **Remote** sends `EVI_REMOTE_TOKEN`, or the token `~/.evi/peers.json` keeps
+  for a peer at that address, to the server; never this machine's own
+  `[web] auth_token`.
+
+## Core-only updates and `SHELL_ABI`
+
+The app can update its Python core (the sidecar) without a full reinstall,
+from a signed manifest that `scripts/build-sidecar-manifest.py` builds in the
+release workflow. A shell stages a core only when the manifest's
+`min_shell_abi` is at most its own `SHELL_ABI`
+(`desktop/src-tauri/src/sidecar_update.rs`). The token handshake above is
+shell ABI 2, and the script's default `min_shell_abi` is 2, so an older shell
+keeps its bundled core and gets the new one only through a full app update.
+When a change breaks how the shell launches the core, bump `SHELL_ABI` and that
+default together. `tests/test_web_hardening.py` fails if the manifest the
+script builds would reach an ABI-1 shell or be refused by the current one.
+
 ## Default build (thin client / dev — no sidecar)
 
 ```
@@ -69,9 +94,11 @@ producing a `dist/evi-server/` **folder** (`evi-server[.exe]` +
 > shipping a folder instead of one file — handled transparently by
 > `bundle.resources` (below).
 
-> **Scope — the "practical" tier.** The sidecar bundles **web + pdf +
-> index** Python deps, so chat, tools, image-gen, the web UI, PDF reading,
-> and semantic search all work with no Python on the target machine.
+> **Scope — the "practical" tier.** The sidecar bundles **web + web-tools +
+> pdf + index + scheduler** Python deps, so chat, tools, image-gen, the web UI,
+> PDF reading, semantic search, scheduled tasks and the
+> [Companion](features-companion) all work with no Python on the target
+> machine (`evi-server --check` fails if APScheduler is missing).
 > Deliberately left out (opt-in via a system Python, to keep the binary
 > ~150–250 MB and dodge native-dep pain): **STT** (`faster-whisper` +
 > PortAudio) and **computer-use** (`pyautogui`). A couple of models still
@@ -142,6 +169,49 @@ winget install Microsoft.VisualStudio.2022.BuildTools --accept-package-agreement
 
 `npx tauri info` reports exactly what's present/missing — use it to confirm
 before building.
+
+### Without the MSVC Build Tools: the GNU toolchain and WebView2Loader.dll
+
+On a box where the Build Tools can't be installed, Rust's GNU toolchain
+(`x86_64-pc-windows-gnu`, with a MinGW-w64 linker on PATH) builds the app
+too. One difference matters for installers: an MSVC build links the WebView2
+loader into `evi-desktop.exe`, while a GNU build loads `WebView2Loader.dll`
+at startup. tauri-build copies the DLL next to the exe in `target/`, so the
+build-folder exe runs, but the bundler doesn't pack it, and an installed app
+then stops with *"WebView2Loader.dll was not found"*.
+
+`scripts/build-desktop.ps1` / `.sh` handle it: they run
+`scripts/stage_webview2_loader.py`, which (for a `*-windows-gnu` target only;
+it prints nothing for MSVC) copies Microsoft's signed loader from the locked
+`webview2-com-sys` crate to `src-tauri/binaries/WebView2Loader.dll` and
+prints the overlay that bundles it next to the exe,
+`src-tauri/tauri.webview2-gnu.conf.json`. When you call `tauri build`
+yourself, add it:
+
+```
+python scripts/stage_webview2_loader.py   # prints the overlay on a GNU toolchain
+cd desktop
+npm run tauri build -- --config src-tauri/tauri.standalone.conf.json --config src-tauri/tauri.webview2-gnu.conf.json
+```
+
+A GNU release build without that overlay prints a `cargo:warning` from
+`build.rs`.
+
+### The Visual C++ runtime in the sidecar
+
+PyMuPDF (PDF reading) links `MSVCP140.dll`, `VCRUNTIME140.dll` and
+`VCRUNTIME140_1.dll`, and PyInstaller bundles a DLL only if the build machine
+has it. Python ships the two VCRUNTIME ones; `MSVCP140.dll` comes from the
+Visual C++ Redistributable in System32, which a fresh or locked-down machine
+may not have. `build-sidecar.{ps1,sh}` therefore run
+`scripts/bundle_vc_runtime.py` after PyInstaller: it fills any of the three
+missing from `_internal/` with the newest Microsoft-signed copy it finds, in
+System32, the build Python's folder, or a wheel in the build venv (numpy's
+`numpy.libs/msvcp140-<hash>.dll` is the same DLL under another name), and
+fails the build if there is none (install the redistributable then). The
+scripts then run the frozen `evi-server --check` and refuse to stage a
+sidecar whose bundled dependencies don't all import. `EVI_PYTHON` picks the
+build venv's interpreter in both scripts.
 
 ## Verification status
 

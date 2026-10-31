@@ -16,6 +16,14 @@ break work into focused pieces:
 - **Workflows** — author a multi-step, optionally-parallel pipeline in TOML
   where each step is its own headless agent and later steps interpolate earlier
   steps' output.
+- **Worktree isolation** — give a subagent profile, each team task or a
+  workflow step a git worktree and branch of its own, so agents that edit
+  files never edit the same checkout, or yours. See
+  [Isolated runs](#isolated-runs-git-worktrees).
+- **Task queue** — the director files tasks in the repository, and
+  `evi task start <id>` runs one in a worktree of its own under the
+  implementer policy. eVi stops at `implemented`; only the director's signed
+  `evi task verify` marks a task verified. See [Task queue](features-tasks).
 - **Federation** — delegate a self-contained task to a *trusted peer eVi* (e.g.
   your GPU box) over plain HTTP, so a small local model can offload heavy work to
   a bigger remote one without any shared cloud.
@@ -36,17 +44,38 @@ concatenated final assistant text. A short `[trace]` of tool calls (each tool
 name + a 200-char preview) is appended so you can see what it did. If the
 subagent errors, you get `ERROR: subagent failed: …` instead.
 
-Tool scoping is by **category**, not per-tool toggle. A subagent profile lists
-the tool *categories* it may use, and the runner pulls every registered tool in
-those categories — so an Explore subagent gets read-only `fs` tools even if the
-global `fs` toggle is otherwise managed elsewhere.
+A subagent profile lists the tool *categories* it may use, or tool *names* for
+a tighter list, and the subagent gets the registered tools that match, **cut to
+what your `[tools]` toggles enable** (and what safe mode allows): a profile can
+never hand a subagent a tool you switched off. A category with no toggle (an
+SDK `@tool`'s or a plugin's own) counts as on. The `explore` profile lists four
+tool names rather than the `fs` category, which also holds `write_file`,
+`edit_file` and `apply_patch`, so an Explore subagent can look around but
+never change anything.
 
 Built-in profiles (`SUBAGENT_PROFILES`):
 
-| Profile | Tool categories | Purpose |
+| Profile | Tools | Purpose |
 |---|---|---|
-| `explore` | `fs` | Read-only investigation; ends with a bulleted summary. |
+| `explore` | `read_file`, `list_dir`, `find_files`, `search_files` | Read-only investigation; ends with a bulleted summary. |
 | `plan` | *(none)* | Produces a numbered implementation plan; calls no tools. |
+
+**Permissions.** A subagent asks through the agent that spawned it. In a chat
+you are watching, its tool prompts are that chat's prompts (in the web app, with
+the same deadline), one at a time however many subagents run at once, and the
+chat's `/auto on` covers it. With no parent UI (`evi team run`, `evi dream`, a
+subagent a scheduled task starts) it runs unattended: auto-approved categories
+run, anything else follows `[auto] unattended_policy` (denied by default), and
+a delegate CLI-agent backend is refused unless `[llm]
+allow_cli_agent_unattended = true`. A subagent of a remote-triggered run
+(federation, A2A, a routine webhook, a channel push) keeps that run's limits.
+See [Unattended runs](features-permissions-and-sandbox#unattended-runs).
+
+**Code review** (`evi review --multi`, `/ultrareview`) runs one subagent per
+lens. Each reviewer gets only the read-only tools of the `fs`, `git` and
+`index` categories (`read_file`, `git_diff`, `git_log`, `find_in_project`, …),
+whatever the `[tools]` toggles say (`--no-tools` gives none), and those run
+without asking; a protected secret is still never read.
 
 These are exposed as tools (category `subagent`):
 
@@ -71,6 +100,8 @@ evi agents                # lists built-in + user + plugin profiles
 
 This writes `~/.evi/agents.toml` (same `[[agent]]` schema as below) and the
 profile is then usable by bare name via `delegate(profile="security", task=…)`.
+`--tools` takes categories or tool names; either way the subagent only gets
+the tools your `[tools]` toggles enable.
 Re-run with `--force` to overwrite; built-in names (`explore`, `plan`) are
 reserved.
 
@@ -86,8 +117,16 @@ never breaks core subagents):
 [[agent]]
 name = "security"
 system_prompt = "You are a security reviewer…"
-tools = ["fs"]            # tool *categories* the subagent may use
+tools = ["fs"]            # tool categories (or tool names) the subagent may use
+isolate = "worktree"      # optional: work in a git worktree of its own
 ```
+
+`isolate = "worktree"` makes every `delegate` of that profile work in a fresh
+git worktree (see [Isolated runs](#isolated-runs-git-worktrees)). `"worktree"`
+is the only value: a profile with any other `isolate` is skipped with a
+warning naming it, rather than run unisolated in the checkout it was meant to
+stay out of, and `evi agents new` writes such a profile back as it was. Add
+`isolate` by editing the file; `evi agents new` has no option for it.
 
 ### Agent teams
 
@@ -110,6 +149,24 @@ evi team clear
 A task whose dependency **fails** is reported (its dependents stay pending rather
 than hanging the run). The core is model-free — `TeamStore` + `drain_team(store,
 run_one)` (injected runner, like ultracode) — and re-exported from `evi.sdk`.
+
+Teammates get the `fs` and `code` tools your toggles enable and run
+unattended: auto-approved calls run (both categories are, by default) and
+anything else follows `[auto] unattended_policy`, denied by default.
+`evi team run` prints that policy, and refuses a delegate CLI-agent backend
+before any teammate starts unless `[llm] allow_cli_agent_unattended = true`.
+
+**Teammates in worktrees (`evi team run --worktree`).** Teammates running in
+parallel all edit one checkout, yours. With `--worktree` each task works in a
+git worktree of its own instead, branch `fix-<task id>` (`fix-t2`, then
+`fix-t2-2` if that is taken) under `<repo>/.worktrees/` of the repository you
+run it in, forked from `[worktree] base_ref` (else `HEAD`). `evi team list`
+shows each task's worktree, and its result ends with a `[worktree]` line
+saying where the work is and what it amounts to. Nothing is merged back. A
+task whose worktree can't be made fails rather than run unisolated, and
+`--worktree` can't be combined with `--peers` (a peer works on its own
+machine). The rules every isolated run follows are in
+[Isolated runs](#isolated-runs-git-worktrees).
 
 **Distributed teammates (`evi team run --peers`).** Local teammates all share one
 backend, so they serialise on a single GPU. With `--peers` (alias `--distribute`)
@@ -139,8 +196,81 @@ the known names.
 
 Workflows live at `~/.evi/workflows/<name>.toml`. Each step may set a `mode`
 (`chat` | `cowork` | `code`) to swap to that mode's tool preset; otherwise it
-uses your enabled tools. Workflow runs are **unattended**, so every step's agent
-auto-approves all tool calls.
+uses your enabled tools. Workflow runs are **unattended**, and the two ways to
+run one differ: `evi workflow run` auto-approves every tool call of every
+step, while a run from the web app (Dispatch, `POST
+/api/dispatch/workflow/{name}`) does not: auto-approved categories run and
+anything that would ask follows `[auto] unattended_policy`, denied by default.
+
+A step with `isolate = "worktree"` (every step, with `evi workflow run
+--worktree`) works in a git worktree of its own, branch
+`fix-<workflow>-<step>` under `<repo>/.worktrees/` of the repository you run
+the workflow in, forked from `[worktree] base_ref` (else `HEAD`), so parallel
+steps that edit files never edit the same checkout. The step's `EVI.md` and
+project anatomy are the worktree's, and its output ends with a `[worktree]`
+line saying where the work is; later steps that interpolate `{step}` see that
+line too. Nothing is merged back, and a step whose worktree can't be made
+fails (its output starts with `ERROR:`) rather than run unisolated. `isolate`
+takes only `"worktree"`: any other value is an error when the file loads. For
+now only `evi workflow run` can isolate a step, so the web app's Dispatch
+refuses a workflow that has an isolated step (HTTP 400) before any step runs.
+See [Isolated runs](#isolated-runs-git-worktrees).
+
+### Isolated runs (git worktrees)
+
+A run held to a worktree works in `<repo>/.worktrees/<branch>/`, where
+`<repo>` is the repository's main checkout (also when the run starts inside
+another worktree, so worktrees never nest). eVi adds `/.worktrees/` to the
+repository's `.git/info/exclude`, so `git status` in your checkout never
+lists them. Isolation comes in two kinds:
+
+- **The whole process:** [`evi run --worktree <branch|auto>`](features-structured-and-batch#cli-single-headless-run)
+  moves eVi itself into the worktree, so its `.evi.toml` (when the
+  repository is trusted), `EVI.md`, MCP servers and every tool follow, and
+  the run report's `worktree` field says what it left there. Add
+  `--policy implementer` for an implementer job: the run may then edit files
+  in the worktree, run the tests, linters and read-only git there (in a
+  trusted repository) and nothing else, without `-y`; once it has changed
+  files, the project's checks run before it may finish. See [Implementer
+  policy](features-permissions-and-sandbox#implementer-policy). `evi task start
+  <id>` runs a task from the [queue](features-tasks) the same way, on branch
+  `task/<id>`, and then runs the task's required checks itself.
+- **One thread:** a subagent profile with `isolate = "worktree"`, a task of
+  `evi team run --worktree` and a workflow step with `isolate = "worktree"`
+  run beside other work in the same process. Only the agent's folder moves,
+  so eVi holds them to it:
+  - the tools that work in eVi's own folder rather than the session's are
+    left out: `monitor`, the git tools and every MCP tool (an MCP server runs
+    where it was started, or wherever its own config points it). They would
+    reach the very checkout the run is kept out of;
+  - a delegate CLI-agent backend (`codex`, `gemini`, `amp`, `qwen`,
+    `copilot`) is refused, since its own tools run in eVi's folder: use
+    `evi run --worktree` or a local or API backend. `evi team run --worktree`,
+    and `evi workflow run` for a workflow with an isolated step, refuse it
+    before anything starts; a profile's `delegate` answers
+    `ERROR: subagent failed: worktree isolation: …`;
+  - settings still come from the folder eVi was started in: its `.evi.toml`
+    applies, not the worktree's. A workflow step gets the worktree's
+    `EVI.md`; subagents and team tasks get no project context, as always.
+
+Every isolated run:
+
+- **holds its worktree locked** (`git worktree lock`, reason `eVi isolated
+  run (pid N on HOST)`) until it ends, so `evi worktree prune` leaves it alone
+  and no second run can share it. A run killed outright leaves the lock
+  behind. `evi task start` takes over a lock that a start on the same machine
+  left when its process died; anything else needs `git worktree unlock` once
+  no run uses the worktree. See
+  [Troubleshooting](troubleshooting#a-worktree-cant-be-locked-for-this-run);
+- **fails closed:** outside git, with a refused backend or a worktree that
+  can't be made, it fails rather than run in your checkout;
+- **merges nothing:** each branch waits for your review. Subagent worktrees
+  are named `fix-<task>` (the task cut to 32 lower-case letters, digits and
+  dashes) and fork from `HEAD`; team tasks and workflow steps fork from
+  `[worktree] base_ref` when it is set.
+
+`evi worktree prune` removes the worktrees whose branches you have merged
+(see [Machine ops](features#machine-ops)).
 
 ### Federation
 
@@ -152,10 +282,16 @@ trust model. Default delegation timeout is **180 s**.
 
 On the **serving** side, `/api/federate` is **off unless** the peer sets
 `[federation] serve = true` (otherwise HTTP 403). When enabled, the served task
-runs **non-interactively**: the peer's agent denies any tool not already in its
-auto-approve list (`permission_callback` returns `False`), so a remote task can't
-trigger surprises like shell or network tools. A peer-side error comes back as a
-JSON `error`, surfaced to the caller as `ERROR: peer <name>: …`.
+runs **non-interactively**: the peer's agent runs only what it pre-approved
+(`[auto] auto_approve`, `allow` rules, trusted dirs and domains) and denies the
+rest, whatever its `[auto] unattended_policy` or `[auto] mode` (yolo,
+accept_edits) says, so a remote task can't trigger surprises like shell or
+network tools. The default `auto_approve` list still includes `fs` and `code`,
+so a peer's task can write files and run `run_python` there; take them out of
+the serving machine's list if it shouldn't. A delegate CLI-agent backend on the
+peer answers `409` unless `[llm] allow_cli_agent_unattended = true`. A
+peer-side error comes back as a JSON `error`, surfaced to the caller as
+`ERROR: peer <name>: …`.
 
 **Fail-safe (LAN):** an eVi serving federation (`serve = true`) while bound to the
 network (`bind_lan = true`, or `evi web --host 0.0.0.0`) **without** `[web]
@@ -217,7 +353,9 @@ which writes a starter template. A workflow file supports:
 - `name`, `description` — metadata.
 - `[vars]` — default variables (override at run time with `--var k=v`).
 - `[[steps]]` — each needs a non-empty `prompt`; optional `id` (defaults to
-  `step<N>`, must be unique), `parallel = true`, `mode`, and `label`.
+  `step<N>`, must be unique), `parallel = true`, `mode`, `label`, and
+  `isolate = "worktree"` (run the step in a git worktree of its own; only
+  `evi workflow run` honours it).
 
 ### Federation (config: `[federation]`; peers: `~/.evi/peers.json`)
 
@@ -286,13 +424,13 @@ back" → the agent calls `delegate_explore`. For broad investigations it can ca
 evi workflow new <name>            # write a starter ~/.evi/workflows/<name>.toml
 evi workflow list                  # list saved workflows (step + parallel counts)
 evi workflow show <name>           # show steps, vars, and prompts
-evi workflow run <name> [--var k=v ...] [--json]
+evi workflow run <name> [--var k=v ...] [--json] [--worktree]
 ```
 
 `evi workflow run` executes each step as its own headless agent (tools
 auto-approved). `--var k=v` overrides a workflow var (repeatable). `--json`
 prints `{step_id: output}` as JSON instead of the live, step-by-step console
-output.
+output. `--worktree` runs every step as if it said `isolate = "worktree"`.
 
 ### CLI — federation / peers
 
@@ -374,7 +512,12 @@ The web UI's Dispatch view (`GET /api/dispatch`) shows every live session with
 its mode, message count, token usage/ceiling, and pending tool count, alongside
 the workflows you can launch. You can run a workflow headless server-side via
 `POST /api/dispatch/workflow/{name}` (body `{ "vars": { ... } }`), where each
-step runs as its own auto-approved agent and the response is `{step_id: output}`.
+step runs as its own unattended agent (auto-approved categories run, anything
+else follows `[auto] unattended_policy`) and the response is `{ "ok": true,
+"outputs": {step_id: output}, "policy": "deny" }`. A delegate CLI-agent backend
+gets `409` unless `[llm] allow_cli_agent_unattended = true`. A workflow with a
+step that says `isolate = "worktree"` gets `400` and runs no step: the server
+can't isolate steps yet, so run that one with `evi workflow run`.
 
 **Live agent-watch.** While the Dispatch panel is open it subscribes to
 `GET /api/dispatch/stream` (Server-Sent Events) and re-renders the session list
@@ -479,8 +622,8 @@ evi peer list
 evi peer run gpu "Summarize the architecture of the repo at /srv/project and list its top 5 risks."
 ```
 
-The big model on the GPU box runs the task non-interactively (only its
-auto-approved tools are available) and returns the final text.
+The big model on the GPU box runs the task non-interactively (only the tools it
+auto-approved run; the rest are denied) and returns the final text.
 
 ### Example 3 — A plugin-supplied "security" subagent
 
@@ -491,14 +634,15 @@ Drop an `agents.toml` into a plugin directory to add a namespaced profile:
 [[agent]]
 name = "security"
 system_prompt = "You are a security reviewer. Read code and report vulnerabilities. Do not modify anything."
-tools = ["fs"]
+# Tool names, not the fs category (which also holds write_file / edit_file):
+tools = ["read_file", "list_dir", "find_files", "search_files"]
 ```
 
 Confirm it's registered, then use it from a chat via the generic delegate tool:
 
 ```text
 evi agents
-# →   <plugin>:security  (fs · plugin)
+# →   <plugin>:security  (read_file, list_dir, find_files, search_files · plugin)
 #       You are a security reviewer. Read code and report vulnerabilities…
 ```
 
@@ -510,9 +654,10 @@ Inside a chat (with `subagent` tools enabled), the model invokes it as
 - **Subagent tools are off by default.** Set `[tools] subagent = true` (it's also
   included in `code` mode). Spawns are not auto-approved unless you add
   `subagent` to `[auto] auto_approve`.
-- **Category-level scoping only.** Profiles grant whole tool *categories*; there
-  is no per-tool allow-list inside a profile. The `explore` profile is read-only
-  (`fs`); the `plan` profile gets no tools at all.
+- **Scoping by category or name, within your toggles.** A profile grants whole
+  tool *categories* or individual tools by name, and either way only the tools
+  your `[tools]` toggles enable. The `explore` profile is read-only (four named
+  `fs` readers); the `plan` profile gets no tools at all.
 - **Parallelism is bounded.** `parallel_research` caps at **6** concurrent
   Explore subagents; the parallel runner uses up to 4 workers by default. A
   single local model serialises inference regardless, so expect speedups mainly
@@ -520,16 +665,26 @@ Inside a chat (with `subagent` tools enabled), the model invokes it as
 - **Subagent depth.** Each subagent runs at most `max_turns=6` and returns text
   plus a short tool trace; it's meant for bounded, one-shot delegation, not
   open-ended sessions.
-- **Workflows are unattended.** Every step auto-approves all tool calls
-  (`enable_auto_all`). Don't put steps that touch dangerous tools (shell,
-  computer control, network writes) into a workflow you run unsupervised unless
-  you trust the prompts. Malformed workflow files are skipped by `list`, and
-  template errors (e.g. an unknown `{ref}` or unescaped brace) raise a clear
-  `WorkflowError`.
+- **Workflows are unattended.** With `evi workflow run` every step
+  auto-approves all tool calls (`enable_auto_all`); from the web app, a call
+  outside your auto-approved categories is denied unless `[auto]
+  unattended_policy = "allow"`. Don't put steps that touch dangerous tools
+  (shell, computer control, network writes) into a workflow you run
+  unsupervised unless you trust the prompts. Malformed workflow files are
+  skipped by `list`, and template errors (e.g. an unknown `{ref}` or unescaped
+  brace) raise a clear `WorkflowError`.
+- **Isolation is per worktree, not a sandbox.** A worktree keeps edits and
+  commits off your checkout's branch; it doesn't stop a tool from reading or
+  writing an absolute path elsewhere. Permission checks apply as usual.
+  Thread-isolated runs go without `monitor`, the git tools and MCP tools, and
+  still read settings from the folder eVi was started in
+  ([Isolated runs](#isolated-runs-git-worktrees)).
 - **Federation is opt-in on both ends.** The caller needs `[tools] federation =
   true` and a `peers.json` entry; the responder needs `[federation] serve =
   true`. Serving is **deny-by-default** for tools — a federated task can only use
-  the responder's already-auto-approved tools, never trigger fresh prompts.
+  the responder's already-auto-approved tools, never trigger fresh prompts, and
+  the responder's own `[auto] mode` or `unattended_policy = "allow"` doesn't
+  widen that.
 - **Security of tokens.** Federation reuses the peer's **web bearer token** over
   plain HTTP — there's no separate trust model and no TLS by default. Keep peers
   on a trusted network (LAN/VPN); `peers.json` lives outside synced config so
